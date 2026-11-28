@@ -67,6 +67,7 @@
     button:disabled { opacity: .5; cursor: default; }
     .download { display: block; border: 1px solid var(--accent); color: var(--accent); text-decoration: none; }
     .download:hover { background: #edf7f0; }
+    .export-spec { margin: 12px 0 0; color: var(--muted); font-size: .85rem; }
     #status { margin: 10px 0 0; min-height: 1.5em; color: var(--muted); font-size: .87rem; overflow-wrap: anywhere; }
     #status.error { color: #a02d22; }
     progress { display: block; width: 100%; height: 8px; margin-top: 8px; accent-color: var(--accent); }
@@ -116,7 +117,7 @@
               <option value="resize">Resize cepat</option>
             </select>
           </label>
-          <label>Skala
+          <label>Skala AI
             <select id="scale">
               <option value="2">2×</option>
               <option value="4">4×</option>
@@ -130,6 +131,7 @@
             </select>
           </label>
         </div>
+        <p class="export-spec">Hasil 5000 × 5000 px · 300 DPI</p>
         <button id="run" type="button" disabled>Perbesar gambar</button>
         <progress id="progress" max="1" aria-label="Progres pemrosesan" hidden></progress>
         <p id="status" role="status"></p>
@@ -169,6 +171,9 @@
     const status = $('status');
     const download = $('download');
 
+    const EXPORT_SIZE = 5000;
+    const EXPORT_DPI = 300;
+    const MAX_AI_PIXELS = 16_000_000;
     const validTypes = new Set(['image/png', 'image/jpeg', 'image/webp']);
     const extensions = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' };
     const cdn = 'https://cdn.jsdelivr.net/npm/';
@@ -303,13 +308,144 @@
       return context;
     }
 
-    function encode(canvas, mime) {
-      return new Promise((resolve, reject) => {
+    function chunkType(bytes, offset) {
+      return String.fromCharCode(...bytes.subarray(offset, offset + 4));
+    }
+
+    function pngWithDensity(bytes) {
+      // PNG stores density as whole pixels per meter in a pHYs chunk.
+      const chunk = new Uint8Array(21);
+      const view = new DataView(chunk.buffer);
+      view.setUint32(0, 9);
+      chunk.set([112, 72, 89, 115], 4);
+      const pixelsPerMeter = Math.round(EXPORT_DPI / 0.0254);
+      view.setUint32(8, pixelsPerMeter);
+      view.setUint32(12, pixelsPerMeter);
+      chunk[16] = 1;
+
+      let crc = 0xffffffff;
+      for (const byte of chunk.subarray(4, 17)) {
+        crc ^= byte;
+        for (let bit = 0; bit < 8; bit++) {
+          crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+        }
+      }
+      view.setUint32(17, crc ^ 0xffffffff);
+
+      const file = new DataView(bytes.buffer);
+      for (let offset = 8; offset + 12 <= bytes.length;) {
+        const size = file.getUint32(offset) + 12;
+        const type = chunkType(bytes, offset + 4);
+        if (type === 'pHYs' || type === 'IDAT') {
+          const end = type === 'pHYs' ? offset + size : offset;
+          return [bytes.subarray(0, offset), chunk, bytes.subarray(end)];
+        }
+        offset += size;
+      }
+      throw new Error('Browser tidak dapat menulis metadata PNG.');
+    }
+
+    function jpegWithDensity(bytes) {
+      const view = new DataView(bytes.buffer);
+      if (view.getUint16(2) === 0xffe0 && chunkType(bytes, 6) === 'JFIF' && bytes[10] === 0) {
+        bytes[13] = 1;
+        view.setUint16(14, EXPORT_DPI);
+        view.setUint16(16, EXPORT_DPI);
+        return [bytes];
+      }
+
+      const app0 = Uint8Array.of(0xff, 0xe0, 0, 16, 74, 70, 73, 70, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0);
+      const marker = new DataView(app0.buffer);
+      marker.setUint16(12, EXPORT_DPI);
+      marker.setUint16(14, EXPORT_DPI);
+      return [bytes.subarray(0, 2), app0, bytes.subarray(2)];
+    }
+
+    function riffChunk(type, payload) {
+      const bytes = new Uint8Array(8 + payload.length + (payload.length % 2));
+      bytes.set(new TextEncoder().encode(type));
+      new DataView(bytes.buffer).setUint32(4, payload.length, true);
+      bytes.set(payload, 8);
+      return bytes;
+    }
+
+    function resolutionExif() {
+      // Little-endian TIFF with XResolution, YResolution and ResolutionUnit.
+      const bytes = new Uint8Array(66);
+      bytes.set([73, 73, 42, 0]);
+      const view = new DataView(bytes.buffer);
+      view.setUint32(4, 8, true);
+      view.setUint16(8, 3, true);
+      const entries = [
+        [0x011a, 5, 50],
+        [0x011b, 5, 58],
+        [0x0128, 3, 2]
+      ];
+      entries.forEach(([tag, type, value], index) => {
+        const offset = 10 + index * 12;
+        view.setUint16(offset, tag, true);
+        view.setUint16(offset + 2, type, true);
+        view.setUint32(offset + 4, 1, true);
+        view.setUint32(offset + 8, value, true);
+      });
+      for (const offset of [50, 58]) {
+        view.setUint32(offset, EXPORT_DPI, true);
+        view.setUint32(offset + 4, 1, true);
+      }
+      return bytes;
+    }
+
+    function webpWithDensity(bytes) {
+      // WebP requires VP8X to signal an EXIF chunk, including on simple files.
+      const file = new DataView(bytes.buffer);
+      const parts = [];
+      const features = new Uint8Array(10);
+      const sizeMinusOne = EXPORT_SIZE - 1;
+      for (const offset of [4, 7]) {
+        features[offset] = sizeMinusOne & 255;
+        features[offset + 1] = (sizeMinusOne >>> 8) & 255;
+        features[offset + 2] = (sizeMinusOne >>> 16) & 255;
+      }
+
+      for (let offset = 12; offset + 8 <= bytes.length;) {
+        const type = chunkType(bytes, offset);
+        const size = file.getUint32(offset + 4, true);
+        const end = offset + 8 + size + (size % 2);
+        if (type === 'VP8X') {
+          features.set(bytes.subarray(offset + 8, offset + 18));
+        } else if (type !== 'EXIF') {
+          if (type === 'ALPH' || (type === 'VP8L' && (bytes[offset + 12] & 0x10))) {
+            features[0] |= 0x10;
+          }
+          parts.push(bytes.subarray(offset, end));
+        }
+        offset = end;
+      }
+      features[0] |= 0x08;
+      parts.unshift(riffChunk('VP8X', features));
+      parts.push(riffChunk('EXIF', resolutionExif()));
+
+      const header = bytes.slice(0, 12);
+      const riffSize = 4 + parts.reduce((total, part) => total + part.length, 0);
+      new DataView(header.buffer).setUint32(4, riffSize, true);
+      return [header, ...parts];
+    }
+
+    async function encode(canvas, mime) {
+      const blob = await new Promise((resolve, reject) => {
         canvas.toBlob((blob) => {
           if (blob?.type === mime) resolve(blob);
           else reject(new Error('Browser tidak dapat menyimpan format ini. Coba pilih PNG.'));
         }, mime, 0.94);
       });
+
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      const writers = {
+        'image/png': pngWithDensity,
+        'image/jpeg': jpegWithDensity,
+        'image/webp': webpWithDensity
+      };
+      return new Blob(writers[mime](bytes), { type: mime });
     }
 
     async function processImage() {
@@ -318,19 +454,12 @@
       const multiplier = Number(scale.value);
       const mime = format.value;
       const useAI = method.value === 'ai';
-      const width = image.naturalWidth * multiplier;
-      const height = image.naturalHeight * multiplier;
+      const fit = EXPORT_SIZE / Math.max(image.naturalWidth, image.naturalHeight);
+      const width = Math.max(1, Math.round(image.naturalWidth * fit));
+      const height = Math.max(1, Math.round(image.naturalHeight * fit));
+      const left = Math.floor((EXPORT_SIZE - width) / 2);
+      const top = Math.floor((EXPORT_SIZE - height) / 2);
       clearResult();
-
-      // Bound memory use, especially when the model assembles its tiled output.
-      if (width > 8192 || height > 8192 || width * height > 32_000_000) {
-        message('Hasil terlalu besar. Pilih 2× atau gunakan gambar sumber yang lebih kecil.', true);
-        return;
-      }
-      if (useAI && width * height > 16_000_000) {
-        message('Mode AI mendukung hasil hingga 16 megapiksel. Gunakan 2× atau Resize cepat.', true);
-        return;
-      }
 
       busy = true;
       for (const control of [fileInput, method, scale, format, run]) control.disabled = true;
@@ -339,13 +468,31 @@
       message(useAI ? 'Menyiapkan model AI…' : 'Memperbesar gambar…');
 
       let context;
+      let modelInput;
       try {
         let enhanced;
         if (useAI) {
           const model = await getModel(multiplier);
+          // Limit the intermediate model output. The export always uses the full canvas.
+          const modelFit = Math.min(
+            1,
+            fit / multiplier,
+            Math.sqrt(MAX_AI_PIXELS / (image.naturalWidth * image.naturalHeight)) / multiplier
+          );
+          let input = image;
+          if (modelFit < 1) {
+            const inputWidth = Math.max(1, Math.floor(image.naturalWidth * modelFit));
+            const inputHeight = Math.max(1, Math.floor(image.naturalHeight * modelFit));
+            const inputContext = canvasContext(inputWidth, inputHeight);
+            modelInput = inputContext.canvas;
+            inputContext.drawImage(image, 0, 0, inputWidth, inputHeight);
+            input = modelInput;
+          }
+          const expectedWidth = (modelInput?.width ?? image.naturalWidth) * multiplier;
+          const expectedHeight = (modelInput?.height ?? image.naturalHeight) * multiplier;
           message('Memperbesar gambar dengan AI…');
           progress.value = 0;
-          const dataURL = await model.upscale(image, {
+          const dataURL = await model.upscale(input, {
             output: 'base64',
             patchSize: 64,
             padding: 12,
@@ -353,31 +500,31 @@
             progress: (fraction) => { progress.value = fraction; }
           });
           enhanced = await decodeImage(dataURL);
-          if (enhanced.naturalWidth !== width || enhanced.naturalHeight !== height) {
+          if (enhanced.naturalWidth !== expectedWidth || enhanced.naturalHeight !== expectedHeight) {
             throw new Error('Model AI menghasilkan ukuran yang tidak sesuai.');
           }
         }
 
         message('Menyiapkan file unduhan…');
-        context = canvasContext(width, height);
-        context.drawImage(image, 0, 0, width, height);
+        context = canvasContext(EXPORT_SIZE, EXPORT_SIZE);
+        context.drawImage(image, left, top, width, height);
         if (enhanced) {
           // ESRGAN produces RGB. Use the source image's scaled alpha as a mask.
           context.globalCompositeOperation = 'source-in';
-          context.drawImage(enhanced, 0, 0, width, height);
+          context.drawImage(enhanced, left, top, width, height);
         }
         if (mime === 'image/jpeg') {
           context.globalCompositeOperation = 'destination-over';
           context.fillStyle = '#fff';
-          context.fillRect(0, 0, width, height);
+          context.fillRect(0, 0, EXPORT_SIZE, EXPORT_SIZE);
         }
 
         const blob = await encode(context.canvas, mime);
         resultURL = URL.createObjectURL(blob);
-        showPreview('after', resultURL, width, height);
+        showPreview('after', resultURL, EXPORT_SIZE, EXPORT_SIZE);
         download.href = resultURL;
         const basename = name.replace(/\.[^.]+$/, '') || 'gambar';
-        download.download = basename + '-' + multiplier + 'x-' + method.value + '.' + extensions[mime];
+        download.download = `${basename}-${EXPORT_SIZE}x${EXPORT_SIZE}-${EXPORT_DPI}dpi.${extensions[mime]}`;
         download.hidden = false;
         message('Selesai. Hasil siap diunduh.');
       } catch (error) {
@@ -386,13 +533,15 @@
         const ownMessage = /^(Komponen AI|Model AI|Bobot model AI|Browser tidak)/.test(detail);
         message(ownMessage ? detail : 'Gambar gagal diproses. Coba skala 2× atau gunakan Resize cepat.', true);
       } finally {
-        if (context) {
-          context.canvas.width = 0;
-          context.canvas.height = 0;
+        for (const canvas of [context?.canvas, modelInput]) {
+          if (!canvas) continue;
+          canvas.width = 0;
+          canvas.height = 0;
         }
         busy = false;
         progress.hidden = true;
-        for (const control of [fileInput, method, scale, format, run]) control.disabled = false;
+        for (const control of [fileInput, method, format, run]) control.disabled = false;
+        scale.disabled = !useAI;
       }
     }
 
@@ -413,6 +562,7 @@
 
     for (const control of [method, scale, format]) {
       control.addEventListener('change', () => {
+        scale.disabled = method.value !== 'ai';
         clearResult();
         if (source) message('');
       });
