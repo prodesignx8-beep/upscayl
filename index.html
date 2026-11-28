@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Image Upscaler (Client-Side)</title>
+  <!-- Memuat TensorFlow.js dan UpscalerJS via CDN -->
+  <script src="https://jsdelivr.net"></script>
+  <script src="https://jsdelivr.net"></script>
+  <script src="https://jsdelivr.net"></script>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 800px; margin: 40px auto; padding: 0 20px; background: #f8fafc; color: #1e293b; }
+    .card { background: white; padding: 24px; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.08); }
+    button { background: #2563eb; color: white; border: none; padding: 10px 20px; border-radius: 8px; cursor: pointer; font-size: 16px; margin-top: 12px; }
+    button:disabled { background: #94a3b8; cursor: not-allowed; }
+    .preview-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 20px; }
+    img { max-width: 100%; border-radius: 8px; border: 1px solid #e2e8f0; }
+    #status { margin-top: 12px; font-weight: 500; color: #0f172a; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>AI Image Upscaler (2x HD)</h2>
+    <p>Proses berjalan 100% di browser Anda tanpa upload ke server.</p>
+    
+    <input type="file" id="upload" accept="image/*" />
+    <br />
+    <button id="upscaleBtn" disabled>Mulai Upscale Gambar</button>
+    <a id="downloadLink" style="display:none; margin-left: 12px; font-weight: bold; color: #16a34a;">Download Hasil HD</a>
+    
+    <div id="status">Silakan pilih gambar terlebih dahulu.</div>
+
+    <div class="preview-grid">
+      <div>
+        <h4>Asli</h4>
+        <img id="originalImg" />
+      </div>
+      <div>
+        <h4>Hasil Upscale</h4>
+        <img id="upscaledImg" />
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const upload = document.getElementById('upload');
+    const upscaleBtn = document.getElementById('upscaleBtn');
+    const originalImg = document.getElementById('originalImg');
+    const upscaledImg = document.getElementById('upscaledImg');
+    const statusText = document.getElementById('status');
+    const downloadLink = document.getElementById('downloadLink');
+
+    // Inisialisasi model AI UpscalerJS
+    const upscaler = new Upscaler({
+      model: DefaultUpscalerJSModel,
+    });
+
+    upload.addEventListener('change', (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        originalImg.src = event.target.result;
+        upscaledImg.src = '';
+        downloadLink.style.display = 'none';
+        upscaleBtn.disabled = false;
+        statusText.textContent = 'Gambar siap. Klik "Mulai Upscale Gambar".';
+      };
+      reader.readAsDataURL(file);
+    });
+
+    upscaleBtn.addEventListener('click', async () => {
+      upscaleBtn.disabled = true;
+      statusText.textContent = 'Sedang memproses AI Upscale... (Tunggu beberapa detik)';
+
+      try {
+        // Menggunakan patchSize agar browser tidak kehabisan memori pada gambar besar
+        const upscaledDataUrl = await upscaler.upscale(originalImg, {
+          patchSize: 64,
+          padding: 4
+        });
+
+        upscaledImg.src = upscaledDataUrl;
+        downloadLink.href = upscaledDataUrl;
+        downloadLink.download = 'undangan-upscaled-hd.png';
+        downloadLink.style.display = 'inline-block';
+        statusText.textContent = 'Selesai! Klik "Download Hasil HD" untuk menyimpan.';
+      } catch (err) {
+        statusText.textContent = 'Terjadi kesalahan: ' + err.message;
+      } finally {
+        upscaleBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
